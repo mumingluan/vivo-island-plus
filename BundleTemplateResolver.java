@@ -59,7 +59,7 @@ final class BundleTemplateResolver {
                 if(field!=null&&field.isStatic()&&field.initialInteger!=null)constants.add(field.initialInteger);
             }
             if(!constants.containsAll(available))continue;
-            Collection<Table> tables=interpret(index,init);
+            Collection<Table> tables=interpret(index,init,new HashSet<>(available));
             List<Table> shade=matching(tables,resources,"shade"),island=matching(tables,resources,"island");
             require(shade.size()==1&&island.size()==1&&shade.get(0)!=island.get(0),"Missing/ambiguous request layout map");
             Table a=shade.get(0),b=island.get(0);
@@ -82,7 +82,8 @@ final class BundleTemplateResolver {
                         &&facts.fields.contains(a.field)&&facts.fields.contains(b.field)
                         &&(calls(facts,"Landroid/os/Bundle;","getInt","(Ljava/lang/String;I)I")
                             ||calls(facts,"Landroid/os/BaseBundle;","getInt","(Ljava/lang/String;I)I"))
-                        &&calls(facts,"Ljava/util/Map;","getOrDefault","(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"))consumers.add(method);
+                        &&(calls(facts,"Ljava/util/Map;","getOrDefault","(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+                            ||calls(facts,"Ljava/util/HashMap;","getOrDefault","(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")))consumers.add(method);
             }
             require(consumers.size()==1,"Missing/ambiguous request map consumer");
             List<DexIndex.MethodData> validators=new ArrayList<>();
@@ -143,6 +144,27 @@ final class BundleTemplateResolver {
                 &&method.ref.type.equals("(Landroid/service/notification/StatusBarNotification;II)Landroid/widget/RemoteViews;")
                 &&method.facts().text("notification.superx.customTemplate")&&method.facts().text("island.superx.customTemplate")
                 &&calls(method.facts(),"Landroid/os/Bundle;","getParcelable","(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;"))parsers.add(method);
+        if(parsers.isEmpty()) {
+            List<DexIndex.Ref> inline=new ArrayList<>();
+            for(DexIndex.MethodData method:index.methods.values())if(!method.isStatic()
+                    &&method.ref.type.equals("(Landroid/service/notification/StatusBarNotification;IZ)V")
+                    &&method.facts().text("notification.superx.customTemplate")&&method.facts().text("island.superx.customTemplate")
+                    &&calls(method.facts(),"Landroid/os/Bundle;","getParcelable","(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;")
+                    &&calls(method.facts(),"Landroid/app/Notification$Builder;","createBigContentView","()Landroid/widget/RemoteViews;")) {
+                int layouts=0;
+                for(DexIndex.MethodData layout:index.methods.values())if(!layout.isStatic()&&layout.ref.owner.equals(method.ref.owner)&&layout.ref.type.equals("(I)I")) {
+                    Set<Integer> ids=new HashSet<>(layout.facts().constants);
+                    for(DexIndex.Ref ref:layout.facts().fields) {
+                        DexIndex.FieldData field=index.declaredFields.get(ref.key());
+                        if(field!=null&&field.isStatic()&&field.initialInteger!=null)ids.add(field.initialInteger);
+                    }
+                    if(ids.contains(resources.get("shade.custom"))&&ids.contains(resources.get("island.custom")))layouts++;
+                }
+                if(layouts==1)inline.add(method.ref);
+            }
+            require(inline.size()==1,"Missing/ambiguous inline custom notification renderer");
+            return new DexIndex.Ref[]{inline.get(0),inline.get(0)};
+        }
         require(parsers.size()==1,"Missing/ambiguous custom RemoteViews parser");DexIndex.MethodData parser=parsers.get(0);
         List<DexIndex.MethodData> renderers=new ArrayList<>();
         for(DexIndex.MethodData method:index.methods.values())if(!method.isStatic()
@@ -174,7 +196,7 @@ final class BundleTemplateResolver {
         }
         require(result!=null,"Request map lacks layout");return result;
     }
-    private static Collection<Table> interpret(DexIndex index,DexIndex.MethodData method)throws IOException {
+    private static Collection<Table> interpret(DexIndex index,DexIndex.MethodData method,Set<Integer> resources)throws IOException {
         int[] code=method.codeUnits();require(code.length>0&&code.length<=8192&&method.incomingWords()==0,"Unbounded request map initializer");
         Object[] registers=new Object[method.registerCount()];require(registers.length>0&&registers.length<=256,"Invalid initializer register count");
         Arrays.fill(registers,UNKNOWN);Object pending=UNKNOWN;
@@ -200,7 +222,7 @@ final class BundleTemplateResolver {
                 DexIndex.Ref field=method.fieldAt(at);Object value=registers[unit>>8];
                 DexIndex.FieldData declaration=index.declaredFields.get(field.key());
                 require(declaration!=null&&declaration.isStatic()&&field.owner.equals(method.ref.owner)
-                        &&field.type.equals("Ljava/util/Map;")&&value instanceof Table,"Unexpected static map publication");
+                        &&(field.type.equals("Ljava/util/Map;")||field.type.equals("Ljava/util/HashMap;"))&&value instanceof Table,"Unexpected static map publication");
                 Table table=(Table)value;require(table.initialized&&table.field==null&&!published.containsKey(field),"Repeated/uninitialized map publication");
                 table.field=field;published.put(field,table);pending=UNKNOWN;
             } else if(invoke(op)) {
@@ -229,7 +251,12 @@ final class BundleTemplateResolver {
             else require(op==0,"Unsupported request map initializer opcode: "+op);
             at+=width;
         }
-        require(returned&&published.size()==allocated.size(),"Incomplete request map initializer");return published.values();
+        require(returned,"Incomplete request map initializer");
+        for(Table table:allocated)if(table.field==null) {
+            require(table.initialized,"Uninitialized local map");
+            for(Number value:table.entries.values())require(!resources.contains(value.value),"Unpublished request layout map");
+        }
+        return published.values();
     }
     private static boolean calls(DexIndex.Facts facts,String owner,String name,String type) {
         return facts.calls.contains(new DexIndex.Ref(owner,name,type));

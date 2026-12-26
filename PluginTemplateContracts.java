@@ -24,7 +24,12 @@ final class PluginTemplateContracts {
         Resources resources = context.getPackageManager().getResourcesForApplication(pkg);
         String[] names = {"vivo_atom_main_island_icon_music", "vivo_atom_main_island_loading", "vivo_atom_main_island_icon_text_right", "vivo_atom_main_island_icon_progress_right"};
         Map<String,Integer> ids = new LinkedHashMap<>();
-        for (int i=0;i<names.length;++i) ids.put(TemplateResolver.ROLES.get(i), resources.getIdentifier(names[i],"id",pkg));
+        for (int i=0;i<names.length;++i) {
+            int id=resources.getIdentifier(names[i],"id",pkg);
+            if(id==0&&TemplateResolver.ROLES.get(i).equals("text"))
+                id=resources.getIdentifier("vivo_atom_main_island_text_switcher_right","id",pkg);
+            ids.put(TemplateResolver.ROLES.get(i),id);
+        }
         plan = TemplateResolver.discover(PluginDexIndex.current(loader), ids);
         plans.put(loader, plan); return plan;
     }

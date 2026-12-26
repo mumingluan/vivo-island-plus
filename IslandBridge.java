@@ -37,11 +37,12 @@ final class IslandBridge {
     private final CreationGuard creations = new CreationGuard();
     private final CapabilityHistory capabilities = new CapabilityHistory();
     private final NativeSourceClaims nativeSources = new NativeSourceClaims();
-    private boolean started, syncing;
+    private boolean startupQueued, started, syncing;
     private NativeIslandAdapter nativeAdapter;
     private long posts, ends, skippedPrivate, skippedUser;
     private boolean probeActionIntegrity;
     private final Runnable syncTask = new Runnable() { public void run() { guardedSync(); } };
+    private final Runnable pluginRefresh = this::refreshPlugins;
     private final Runnable auditTask = new Runnable() { public void run() { writeAudit(); } };
     private final Runnable capabilityAuditTask = new Runnable() { public void run() { writeCapabilities(); } };
 
@@ -83,6 +84,16 @@ final class IslandBridge {
     }
 
     void connected() { worker.post(new Runnable() { public void run() {
+        if (started) {
+            refreshConnection();
+        } else if (!startupQueued) {
+            startupQueued = true;
+            UnlockStartup.schedule(context, worker, IslandBridge.this::refreshConnection);
+        }
+    }}); }
+
+    private void refreshConnection() {
+        startupQueued = false;
         try {
             ensureStarted();
             for (String key : new ArrayList<>(entries.keySet())) end(key);
@@ -98,11 +109,12 @@ final class IslandBridge {
             nativeSources.retainOnly(notifications.keySet());
             guardedSync();
         } catch (Throwable t) { error("connect", t); }
-    }}); }
+    }
 
     void posted(final StatusBarNotification sbn) {
         if (sbn == null || own(sbn)) return;
         worker.post(new Runnable() { public void run() {
+            if (!started) return;
             notifications.put(sbn.getKey(), sbn);
             nativeSources.observed(sbn.getKey(), sbn.getPostTime());
             sourceTimeouts.posted(sbn.getKey(), sbn.getPostTime(), sbn.getNotification().getTimeoutAfter());
@@ -114,6 +126,7 @@ final class IslandBridge {
     void removed(final StatusBarNotification sbn, final int reason) {
         if (sbn == null) return;
         worker.post(new Runnable() { public void run() {
+            if (!started) return;
             if (own(sbn)) {
                 event("mirror removed reason=" + reason + " id=" + sbn.getId());
                 String source = sbn.getNotification().extras.getString(IslandPayload.MARKER + ".source");
@@ -132,11 +145,20 @@ final class IslandBridge {
         }});
     }
 
-    void rankingChanged() { worker.post(new Runnable() { public void run() { reconcile(); schedule(); } }); }
-
-    void pluginsChanged() { worker.post(new Runnable() { public void run() {
-        displayState.attach(); discoverNative(); schedule();
+    void rankingChanged() { worker.post(new Runnable() { public void run() {
+        if (started) { reconcile(); schedule(); }
     }}); }
+
+    synchronized void pluginsChanged() {
+        if (!worker.hasCallbacks(pluginRefresh)) worker.post(pluginRefresh);
+    }
+
+    private void refreshPlugins() {
+        if (!started) return;
+        displayState.attach();
+        discoverNative();
+        schedule();
+    }
 
     void nativeSourceClaim(final StatusBarNotification source) {
         if (source == null || own(source)) return;
@@ -150,7 +172,7 @@ final class IslandBridge {
     }
 
     private void discoverNative() {
-        NativeIslandAdapter candidate = NativeIslandAdapter.discover(listener.getClass().getClassLoader());
+        NativeIslandAdapter candidate = NativeIslandAdapter.discover(listener.getClass().getClassLoader(), nativeAdapter);
         if (candidate != null) nativeAdapter = candidate;
         if (nativeAdapter == null) return;
         for (String id : new ArrayList<>(previousNativeIds)) {

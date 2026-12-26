@@ -51,6 +51,21 @@ final class DependencyResolver {
             for (DexIndex.Ref call : facts.calls) publishes |= publishers.contains(call);
             if (publishes && mapCall(facts, "put")) starters.add(method.ref);
         }
+        if(starters.isEmpty()) {
+            // Newer Dagger factories fill providers and publish the cache themselves.
+            for(DexIndex.MethodData method:index.methods.values()) {
+                if(method.ref.name.startsWith("<")||!method.facts().fields.contains(singleton)
+                        ||!mapCall(method.facts(),"put"))continue;
+                int[] code=method.codeUnits();boolean publishes=false;
+                for(int at=0;at<code.length;) {
+                    int op=code[at]&255,width=DexIndex.width(op);
+                    if(width<=0||at+width>code.length||op==0&&code[at]!=0)break;
+                    if(op==0x69&&method.fieldAt(at).equals(singleton))publishes=true;
+                    at+=width;
+                }
+                if(publishes)starters.add(method.ref);
+            }
+        }
         if (starters.size() != 1) throw new IOException("Missing/ambiguous dependency initializer: " + starters.size());
         return starters.get(0);
     }

@@ -41,14 +41,17 @@ final class OfficialMusicCompat {
                     ArrayList<File> files = new ArrayList<>(); files.add(new File(info.sourceDir));
                     if (info.splitSourceDirs != null) for (String path : info.splitSourceDirs) files.add(new File(path));
                     MusicResolver.Plan plan = MusicResolver.discover(DexIndex.readApks(files));
-                    final Method lists = DexMembers.method(plan.islandList, loader);
+                    final List<Method> lists = new ArrayList<>();
+                    lists.add(DexMembers.method(plan.islandList, loader));
+                    if (plan.playerList != null && !plan.playerList.equals(plan.islandList))
+                        lists.add(DexMembers.method(plan.playerList, loader));
                     final Method gate = DexMembers.method(plan.gate, loader);
                     final Method change = DexMembers.method(plan.sourceChange, loader);
                     if (!(p.thisObject instanceof Application) || !change.getDeclaringClass().isInstance(p.thisObject))
                         throw new ReflectiveOperationException("Source dispatch owner is not this application");
                     final Application app = (Application) p.thisObject;
                     Method onCreate = app.getClass().getMethod("onCreate");
-                    hooks.add(XposedBridge.hookMethod(lists, new XC_MethodHook() {
+                    for (Method list : lists) hooks.add(XposedBridge.hookMethod(list, new XC_MethodHook() {
                         protected void afterHookedMethod(MethodHookParam p) {
                             if (!(p.getResult() instanceof List)) return;
                             ArrayList<Object> result = new ArrayList<>((List<?>) p.getResult());
@@ -164,8 +167,12 @@ final class OfficialMusicCompat {
                 // Dispatch through the discovered stock AudioFeatures entry.
                 // The count comes from actual eligible sessions; no private
                 // Application field or obfuscated member name is required.
-                sourceChange.invoke(application, source, isPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_NONE,
-                        100, current.size());
+                Object[] args = sourceChange.getParameterTypes().length == 5
+                        ? new Object[]{source, isPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_NONE,
+                            100, current.size(), false}
+                        : new Object[]{source, isPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_NONE,
+                            100, current.size()};
+                sourceChange.invoke(application, args);
                 selected = source;
                 selectedPlaying = isPlaying;
             }

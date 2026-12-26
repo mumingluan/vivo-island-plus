@@ -56,7 +56,7 @@ final class BeanPropertyResolver {
             DexIndex.Facts facts=method.facts();
             if(!facts.calls.containsAll(Arrays.asList(core.post,core.mainFactory,core.leftFactory,core.rightFactory))
                     ||!facts.strings.contains("notification.superx.keepScreenOn")||!facts.strings.contains("island.superx.islandClick"))continue;
-            BeanValueFlow flow=new BeanValueFlow(method);Map<String,List<Set<Integer>>> labels=labels(flow);
+            BeanValueFlow flow=new BeanValueFlow(method);Map<String,List<Set<Integer>>> labels=labels(index,flow);
             for(int post:flow.states.keySet())if(call(flow,post,core.post)) {
                 int[] args=flow.graph.arguments(post);if(args.length!=2)continue;
                 Integer root=flow.single(flow.at(post,args[1]));if(!factory(flow,root,core.mainFactory))continue;
@@ -113,32 +113,102 @@ final class BeanPropertyResolver {
     private static boolean append(DexIndex.Ref call) {
         return call.owner.equals(BUILDER)&&call.name.equals("append")&&call.type.endsWith(")Ljava/lang/StringBuilder;");
     }
-    private static Map<String,List<Set<Integer>>> labels(BeanValueFlow flow)throws IOException {
+    private static final class AppendValue {
+        final Set<Integer> builder,values; final String text;
+        AppendValue(Set<Integer> builder,Set<Integer> values,String text){this.builder=builder;this.values=values;this.text=text;}
+    }
+    private static Map<String,List<Set<Integer>>> labels(DexIndex index,BeanValueFlow flow)throws IOException {
+        Map<Integer,List<AppendValue>> events=new LinkedHashMap<>();
+        for(int pc:flow.states.keySet())if(BeanOrigins.invoke(flow.graph.code[pc]&255)) {
+            DexIndex.Ref ref=flow.graph.method.invokedAt(pc);int[] args=flow.graph.arguments(pc);
+            List<AppendValue> values=new ArrayList<>();
+            if(append(ref)&&args.length==2) {
+                Set<Integer> value=flow.at(pc,args[1]);
+                values.add(new AppendValue(flow.at(pc,args[0]),value,string(flow,value)));
+            } else {
+                DexIndex.MethodData helper=index.get(ref);
+                if(helper!=null&&helper.isStatic()&&helper.facts().instructions<=80&&helper.exceptionHandlers().isEmpty())
+                    values=outlinedAppends(helper,flow,pc,args);
+            }
+            if(!values.isEmpty())events.put(pc,values);
+        }
         Map<String,List<Set<Integer>>> result=new LinkedHashMap<>();
-        for(int pc:flow.states.keySet())if(BeanOrigins.invoke(flow.graph.code[pc]&255)&&append(flow.graph.method.invokedAt(pc))) {
-            int[] args=flow.graph.arguments(pc);if(args.length!=2)continue;String text=string(flow,flow.at(pc,args[1]));
-            if(text==null)continue;Matcher label=LABEL.matcher(text);if(!label.find())continue;
-            Set<Integer> builder=flow.at(pc,args[0]);Integer definition=flow.single(builder);
-            if(definition==null||definition<0||(flow.graph.code[definition]&255)!=0x22
-                    ||!flow.graph.method.typeAt(definition).equals(BUILDER))continue;
-            Set<Integer> next=nextAppends(flow,pc,builder);if(next.size()!=1)continue;
-            int valueAt=next.iterator().next();int[] valueArgs=flow.graph.arguments(valueAt);if(valueArgs.length!=2)continue;
-            Set<Integer> values=flow.at(valueAt,valueArgs[1]);
-            if(values.contains(-1)||values.stream().allMatch(value->value<0||literal(flow.graph.code[value]&255)))continue;
-            result.computeIfAbsent(label.group(1),key->new ArrayList<>()).add(values);
+        for(int pc:events.keySet()) {
+            List<AppendValue> values=events.get(pc);
+            for(int i=0;i<values.size();i++) {
+                AppendValue label=values.get(i);if(label.text==null||label.builder.contains(-1))continue;
+                Matcher match=LABEL.matcher(label.text);if(!match.find())continue;
+                List<AppendValue> next=new ArrayList<>();
+                for(int j=i+1;j<values.size();j++)if(values.get(j).builder.equals(label.builder)){next.add(values.get(j));break;}
+                if(next.isEmpty())next=nextAppends(flow,pc,label.builder,events);
+                if(next.size()!=1)continue;Set<Integer> value=next.get(0).values;
+                if(value==null||value.contains(-1))continue;
+                result.computeIfAbsent(match.group(1),key->new ArrayList<>()).add(value);
+            }
         }
         return result;
     }
-    private static Set<Integer> nextAppends(BeanValueFlow flow,int start,Set<Integer> builder)throws IOException {
-        Set<Integer> seen=new HashSet<>(),result=new LinkedHashSet<>();ArrayDeque<Integer> queue=new ArrayDeque<>(flow.graph.edges.get(start));
+    private static List<AppendValue> nextAppends(BeanValueFlow flow,int start,Set<Integer> builder,Map<Integer,List<AppendValue>> events)throws IOException {
+        Set<Integer> seen=new HashSet<>();List<AppendValue> result=new ArrayList<>();
+        ArrayDeque<Integer> queue=new ArrayDeque<>(flow.graph.edges.get(start));
         while(!queue.isEmpty()) {
-            int pc=queue.removeFirst();if(!seen.add(pc))continue;
-            if(BeanOrigins.invoke(flow.graph.code[pc]&255)&&append(flow.graph.method.invokedAt(pc))) {
-                int[] args=flow.graph.arguments(pc);if(args.length>=1&&flow.at(pc,args[0]).equals(builder)){result.add(pc);continue;}
+            int pc=queue.removeFirst();if(!seen.add(pc))continue;boolean found=false;
+            for(AppendValue event:events.getOrDefault(pc,Collections.emptyList()))if(event.builder.equals(builder)) {
+                result.add(event);found=true;break;
             }
-            queue.addAll(flow.graph.edges.get(pc));
+            if(!found) {
+                boolean escapes=false;
+                if(BeanOrigins.invoke(flow.graph.code[pc]&255)) {
+                    DexIndex.Ref call=flow.graph.method.invokedAt(pc);
+                    if(!(call.owner.equals(BUILDER)&&call.name.equals("toString")))
+                        for(int arg:flow.graph.arguments(pc))if(flow.at(pc,arg).equals(builder))escapes=true;
+                }
+                if(!escapes)queue.addAll(flow.graph.edges.get(pc));
+            }
         }
         return result;
+    }
+    /** Only straight-line StringBuilder helpers are interpreted; names are irrelevant. */
+    private static List<AppendValue> outlinedAppends(DexIndex.MethodData helper,BeanValueFlow caller,int site,int[] actual)throws IOException {
+        List<AppendValue> result=new ArrayList<>();
+        for(DexIndex.Ref call:helper.facts().calls)
+            if(!append(call)&&!(call.owner.equals(BUILDER)&&(call.name.equals("<init>")||call.name.equals("toString"))))return result;
+        BeanValueFlow flow=new BeanValueFlow(helper);
+        Integer allocation=null;
+        for(int pc:flow.states.keySet())if((flow.graph.code[pc]&255)==0x22&&helper.typeAt(pc).equals(BUILDER)) {
+            if(allocation!=null)return result;allocation=pc;
+        }
+        if(allocation!=null) {
+            boolean returned=false;
+            for(int pc:flow.states.keySet())if((flow.graph.code[pc]&255)==0x11) {
+                if(!flow.at(pc,flow.graph.code[pc]>>8).equals(Collections.singleton(allocation)))return result;
+                returned=true;
+            }
+            if(!returned)return result;
+        }
+        for(int pc:new TreeSet<>(flow.states.keySet())) {
+            int op=flow.graph.code[pc]&255;
+            if(op>=0x28&&op<=0x3d||op>=0x59&&op<=0x6d)return Collections.emptyList();
+            if(!BeanOrigins.invoke(op)||!append(helper.invokedAt(pc)))continue;
+            int[] args=flow.graph.arguments(pc);if(args.length!=2)return Collections.emptyList();
+            Set<Integer> builder=helperArgument(flow,flow.at(pc,args[0]),caller,site,actual);
+            if(builder==null) {
+                Integer builderAllocation=flow.single(flow.at(pc,args[0]));
+                if(builderAllocation==null||builderAllocation<0||(flow.graph.code[builderAllocation]&255)!=0x22
+                        ||!helper.typeAt(builderAllocation).equals(BUILDER)||!helper.ref.type.endsWith(")"+BUILDER))return Collections.emptyList();
+                builder=Collections.singleton(site);
+            }
+            Set<Integer> value=helperArgument(flow,flow.at(pc,args[1]),caller,site,actual);
+            String text=value==null?string(flow,flow.at(pc,args[1])):string(caller,value);
+            result.add(new AppendValue(builder,value,text));
+        }
+        return result;
+    }
+    private static Set<Integer> helperArgument(BeanValueFlow helper,Set<Integer> values,BeanValueFlow caller,int site,int[] actual)throws IOException {
+        Integer definition=helper.single(values);if(definition==null||definition>-2)return null;
+        int parameter=-2-definition;if(parameter>=helper.graph.frameWordOffsets.size())return null;
+        int word=helper.graph.frameWordOffsets.get(parameter);if(word>=actual.length)return null;
+        return caller.at(site,actual[word]);
     }
     private static String string(BeanValueFlow flow,Set<Integer> values)throws IOException {
         Integer pc=flow.single(values);if(pc==null||pc<0)return null;int op=flow.graph.code[pc]&255;

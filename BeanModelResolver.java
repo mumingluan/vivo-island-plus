@@ -120,7 +120,7 @@ final class BeanModelResolver {
             for(DexIndex.Ref field:copy.fields.values())if(field.type.equals("I")||field.type.equals("Z"))tracked.add(field);
             Set<DexIndex.Ref> reads=new HashSet<>();
             // Decode reads without caching facts for every unrelated plugin method.
-            for(DexIndex.MethodData body:index.methods.values())reads.addAll(body.fieldReads(tracked));
+            for(DexIndex.MethodData body:index.methods.values())body.collectFieldReads(tracked,reads);
             Set<DexIndex.Ref> unreadModel=new LinkedHashSet<>(),unreadDto=new LinkedHashSet<>();int booleans=0,integers=0;
             for(Map.Entry<DexIndex.Ref,Set<DexIndex.Ref>> projection:projected.entrySet())for(DexIndex.Ref slot:projection.getValue()) {
                 DexIndex.Ref target=copy.fields.get(slot);if(target==null||!tracked.contains(target)||reads.contains(target))continue;
@@ -261,7 +261,7 @@ final class BeanModelResolver {
         Set<Integer> builders=new HashSet<>();Map<Integer,DexIndex.Ref> result=new LinkedHashMap<>();
         for(int pc:flow.states.keySet())if(BeanOrigins.invoke(flow.graph.code[pc]&255)) {
             DexIndex.Ref call=flow.graph.method.invokedAt(pc);int[] args=flow.graph.arguments(pc);
-            if(call.owner.equals("Ljava/lang/StringBuilder;")&&call.name.equals("append")&&args.length==2) {
+            if(call.owner.equals("Ljava/lang/StringBuilder;")&&(call.name.equals("append")||call.name.equals("<init>"))&&args.length==2) {
                 String text=string(flow,flow.at(pc,args[1]));Integer builder=flow.single(flow.at(pc,args[0]));
                 if(text!=null&&text.contains(KEYGUARD_TEXT)&&builder!=null&&builder>=0)builders.add(builder);
             }
@@ -285,7 +285,8 @@ final class BeanModelResolver {
                 DexIndex.Ref ref=flow.graph.method.invokedAt(pc);
                 if(ref.owner.equals(logger.owner)&&ref.type.equals(logger.type)){found.add(pc);continue;}
             }
-            queue.addAll(flow.graph.edges.get(pc));
+            // Do not attribute another collection item's logs to this getter.
+            for(int next:flow.graph.edges.get(pc))if(!flow.graph.dominates(next,pc))queue.add(next);
         }
         return found;
     }

@@ -1,6 +1,6 @@
 package com.axuan.vivoislandplus;
 
-import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -35,9 +35,14 @@ final class DexIndex {
 
         String key() { return owner + "->" + name + type; }
         @Override public String toString() { return key(); }
-        @Override public int hashCode() { return key().hashCode(); }
+        @Override public int hashCode() {
+            return (owner.hashCode() * 31 + name.hashCode()) * 31 + type.hashCode();
+        }
         @Override public boolean equals(Object other) {
-            return other instanceof Ref && key().equals(((Ref) other).key());
+            if (this == other) return true;
+            if (!(other instanceof Ref)) return false;
+            Ref ref = (Ref) other;
+            return owner.equals(ref.owner) && name.equals(ref.name) && type.equals(ref.type);
         }
     }
 
@@ -138,25 +143,19 @@ final class DexIndex {
             if (opcode != 0x22 && opcode != 0x1f && opcode != 0x1c) throw new IOException("Not an object type instruction");
             return reader.item(reader.types, units[offset + 1]);
         }
-        Set<Ref> fieldReads(Set<Ref> tracked)throws IOException {
-            Set<Ref> found=new LinkedHashSet<>();int[] units=codeUnits();
-            for(int at=0;at<units.length;) {
-                int unit=units[at],op=unit&255,width;
-                if(unit==0x100||unit==0x200) {
-                    if(at+2>units.length)throw new IOException("Truncated switch payload");
-                    width=unit==0x100?4+units[at+1]*2:2+units[at+1]*4;
-                } else if(unit==0x300) {
-                    if(at+4>units.length)throw new IOException("Truncated array payload");
-                    long bytes=(long)units[at+1]*Integer.toUnsignedLong(units[at+2]|units[at+3]<<16);
-                    if(bytes>units.length*2L)throw new IOException("Unbounded array payload");width=4+(int)((bytes+1)/2);
-                } else width=DexIndex.width(op);
-                if(width<=0||at>units.length-width)throw new IOException("Malformed field-read input");
-                if(op>=0x52&&op<=0x58||op>=0x60&&op<=0x66) {
-                    Ref ref=reader.item(reader.fieldIds,units[at+1]);if(tracked.contains(ref))found.add(ref);
+        void collectFieldReads(Set<Ref> tracked, Set<Ref> found) throws IOException {
+            int size = reader.u32(code + 12), start = code + 16;
+            reader.range(start, (long) size * 2);
+            for (int at = 0; at < size;) {
+                int offset = start + at * 2;
+                int unit = reader.u16(offset), op = unit & 255;
+                int width = reader.instructionWidth(unit, offset, size - at);
+                if ((op >= 0x52 && op <= 0x58) || (op >= 0x60 && op <= 0x66)) {
+                    Ref ref = reader.item(reader.fieldIds, reader.u16(offset + 2));
+                    if (tracked.contains(ref)) found.add(ref);
                 }
-                at+=width;
+                at += width;
             }
-            return found;
         }
         Facts facts() throws IOException {
             if (facts == null) facts = reader.facts(code);
@@ -173,16 +172,14 @@ final class DexIndex {
                         continue;
                     }
                     try (InputStream stream = zip.getInputStream(entry)) {
-                        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                        byte[] buffer = new byte[16384];
-                        int count;
-                        while ((count = stream.read(buffer)) != -1) {
-                            if (bytes.size() + count > 64 * 1024 * 1024) {
-                                throw new IOException("DEX exceeds analysis limit");
-                            }
-                            bytes.write(buffer, 0, count);
+                        long size = entry.getSize();
+                        if (size < 0 || size > 64 * 1024 * 1024) {
+                            throw new IOException("Invalid DEX size");
                         }
-                        result.addDex(bytes.toByteArray());
+                        byte[] bytes = new byte[(int) size];
+                        new DataInputStream(stream).readFully(bytes);
+                        if (stream.read() != -1) throw new IOException("DEX size mismatch");
+                        result.addDex(bytes);
                     }
                 }
             }
@@ -323,13 +320,28 @@ final class DexIndex {
                         int flags = cursor.uleb(), code = cursor.uleb();
                         Ref ref = item(methodIds, index);
                         if (code == 0) continue;
-                        if (target.methods.containsKey(ref.key())) {
+                        if (target.methods.putIfAbsent(ref.key(), new MethodData(ref, flags, code, this)) != null) {
                             throw new IOException("Duplicate method across APK DEX");
                         }
-                        target.methods.put(ref.key(), new MethodData(ref, flags, code, this));
                     }
                 }
             }
+        }
+
+        private int instructionWidth(int unit, int offset, int remaining) throws IOException {
+            long length = width(unit & 255);
+            if ((unit & 255) == 0 && unit != 0) {
+                if (remaining < 2) throw new IOException("Truncated DEX payload");
+                int size = u16(offset + 2);
+                if (unit == 0x100) length = 4 + 2L * size;
+                else if (unit == 0x200) length = 2 + 4L * size;
+                else if (unit == 0x300 && remaining >= 4) {
+                    long elements = Integer.toUnsignedLong(u32(offset + 4));
+                    length = 4 + (elements * size + 1) / 2;
+                } else throw new IOException("Invalid DEX payload");
+            }
+            if (length <= 0 || length > remaining) throw new IOException("Invalid DEX instruction");
+            return (int) length;
         }
 
         Facts facts(int code) throws IOException {
@@ -338,19 +350,7 @@ final class DexIndex {
             range(start, (long) size * 2);
             for (int at = 0; at < size;) {
                 int unit = u16(start + at * 2), opcode = unit & 255;
-                int width = width(opcode);
-                if (opcode == 0 && unit != 0) {
-                    int payloadSize = u16(start + (at + 1) * 2);
-                    if (unit == 0x100) width = 4 + 2 * payloadSize;
-                    else if (unit == 0x200) width = 2 + 4 * payloadSize;
-                    else if (unit == 0x300) {
-                        long elements = Integer.toUnsignedLong(u32(start + (at + 2) * 2));
-                        long length = 4 + (elements * payloadSize + 1) / 2;
-                        if (length > Integer.MAX_VALUE) throw new IOException("Invalid DEX payload");
-                        width = (int) length;
-                    } else throw new IOException("Unknown DEX payload");
-                }
-                if (width == 0 || width > size - at) throw new IOException("Invalid DEX instruction");
+                int width = instructionWidth(unit, start + at * 2, size - at);
                 result.instructions++;
                 result.opcodes.add(opcode);
                 if (opcode == 0x1a || opcode == 0x1b) {

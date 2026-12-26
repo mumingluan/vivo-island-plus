@@ -20,7 +20,7 @@ final class PluginDependencyContracts {
         Plan found = new Plan(cache, DependencyResolver.singleton(index, cache), DependencyResolver.initializer(index, cache));
         Field singleton = DexMembers.field(found.singleton, loader);
         Method method = DexMembers.method(found.cache, loader), initializer = DexMembers.method(found.initializer, loader);
-        if (!Modifier.isStatic(singleton.getModifiers()) || Modifier.isStatic(initializer.getModifiers())
+        if (!Modifier.isStatic(singleton.getModifiers())
                 || !method.getDeclaringClass().isAssignableFrom(singleton.getType()))
             throw new ReflectiveOperationException("Plugin dependency runtime contract changed");
         plans.put(loader, found); return found;

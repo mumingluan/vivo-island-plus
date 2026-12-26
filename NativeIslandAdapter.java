@@ -32,9 +32,11 @@ final class NativeIslandAdapter {
         public void remove(Runnable action) { main.removeCallbacks(action); }
     };
 
-    static NativeIslandAdapter discover(ClassLoader host) {
+    static NativeIslandAdapter discover(ClassLoader host, NativeIslandAdapter current) {
         try {
-            for (ClassLoader candidate : PluginLoaderContracts.loaders(host)) {
+            List<ClassLoader> candidates = PluginLoaderContracts.loaders(host);
+            if (current != null && candidates.contains(current.loader)) return current;
+            for (ClassLoader candidate : candidates) {
                 try {
                     // Class presence is insufficient: touching INSTANCE before the
                     // official dependency container starts permanently poisons <clinit>.
@@ -149,11 +151,14 @@ final class NativeIslandAdapter {
     }
 
     private static void installCardCompat(final ClassLoader loader) {
-        Class<?> template = XposedHelpers.findClass("com.vivo.notification.template.v2.template.CustomSuperXTemplate", loader);
+        final java.lang.reflect.Method content;
+        try { content = DexMembers.method(PluginBundleTemplateContracts.plan(loader).customRenderer, loader); }
+        catch (Exception failure) { throw new IllegalStateException("Custom card renderer unavailable", failure); }
+        Class<?> template = content.getDeclaringClass();
         final LegacyNightActions nightActions;
         try { nightActions = LegacyNightActions.resolve(loader, android.view.ViewGroup.class); }
         catch (ReflectiveOperationException failure) { throw new IllegalStateException("Action night-mode contract unavailable", failure); }
-        XposedHelpers.findAndHookMethod(template, "applyContent", StatusBarNotification.class, int.class, new XC_MethodHook() {
+        XposedBridge.hookMethod(content, new XC_MethodHook() {
             protected void beforeHookedMethod(MethodHookParam p) {
                 XposedHelpers.setAdditionalInstanceField(p.thisObject, MARKER,
                         marked((StatusBarNotification) p.args[0]));
@@ -166,7 +171,8 @@ final class NativeIslandAdapter {
                         XposedHelpers.getIntField(p.thisObject, "mRefreshState") == 1);
             }
         });
-        XposedHelpers.findAndHookMethod(template, "updateLNForNightMode", new XC_MethodHook() {
+        java.lang.reflect.Method night = optionalMethod(template, "updateLNForNightMode");
+        if (night != null) XposedBridge.hookMethod(night, new XC_MethodHook() {
             protected void beforeHookedMethod(MethodHookParam p) {
                 if (!Boolean.TRUE.equals(XposedHelpers.getAdditionalInstanceField(p.thisObject, MARKER))) return;
                 try {
@@ -192,7 +198,16 @@ final class NativeIslandAdapter {
                 p.setResult(null);
             }
         });
-        XposedHelpers.findAndHookMethod(template, "updateAppearanceForAod", boolean.class, new XC_MethodHook() {
+        java.lang.reflect.Method load = optionalMethod(template, "loadContentForRemoteViews", android.widget.RemoteViews.class, StatusBarNotification.class, int.class);
+        if (load != null) XposedBridge.hookMethod(load, new XC_MethodHook() {
+            protected void afterHookedMethod(MethodHookParam p) {
+                if (p.getThrowable() == null && !Boolean.TRUE.equals(XposedHelpers.getAdditionalInstanceField(p.thisObject, MARKER + ".ambient")))
+                    restoreCallControls(p.thisObject);
+            }
+        });
+        java.lang.reflect.Method aod = optionalMethod(template, "updateAppearanceForAod", boolean.class);
+        if (aod == null) aod = optionalMethod(template, "updateAppearanceForAod", boolean.class, boolean.class);
+        if (aod != null) XposedBridge.hookMethod(aod, new XC_MethodHook() {
             protected void beforeHookedMethod(MethodHookParam p) {
                 if (Boolean.TRUE.equals(XposedHelpers.getAdditionalInstanceField(p.thisObject, MARKER)))
                     XposedHelpers.setAdditionalInstanceField(p.thisObject, MARKER + ".ambient", p.args[0]);
@@ -201,11 +216,14 @@ final class NativeIslandAdapter {
                 if (p.getThrowable() == null && Boolean.FALSE.equals(p.args[0])) restoreCallControls(p.thisObject);
             }
         });
-        XposedHelpers.findAndHookMethod(template, "updateFullAodAmount", float.class, boolean.class, new XC_MethodHook() {
+        java.lang.reflect.Method amount = optionalMethod(template, "updateFullAodAmount", float.class, boolean.class);
+        if (amount == null) amount = optionalMethod(template, "updateFullAodAmount", boolean.class, float.class, boolean.class);
+        final int amountIndex = amount != null && amount.getParameterTypes()[0] == float.class ? 0 : 1;
+        if (amount != null) XposedBridge.hookMethod(amount, new XC_MethodHook() {
             protected void beforeHookedMethod(MethodHookParam p) {
                 if (!Boolean.TRUE.equals(XposedHelpers.getAdditionalInstanceField(p.thisObject, MARKER))) return;
                 float before = XposedHelpers.getFloatField(p.thisObject, "mProcessAmount");
-                float after = (Float) p.args[0];
+                float after = (Float) p.args[amountIndex];
                 p.setObjectExtra(MARKER, before <= .5f && after > .5f);
                 if (before > .5f && after <= .5f)
                     XposedHelpers.setAdditionalInstanceField(p.thisObject, MARKER + ".ambient", true);
@@ -217,6 +235,14 @@ final class NativeIslandAdapter {
                 }
             }
         });
+    }
+
+    private static java.lang.reflect.Method optionalMethod(Class<?> owner, String name, Class<?>... parameters) {
+        for (Class<?> type = owner; type != null; type = type.getSuperclass()) {
+            try { java.lang.reflect.Method method = type.getDeclaredMethod(name, parameters); method.setAccessible(true); return method; }
+            catch (NoSuchMethodException absent) { }
+        }
+        return null;
     }
 
     private static boolean isCall(Notification source) {
